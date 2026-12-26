@@ -141,10 +141,11 @@
 
     /* tabs */
     #follow-pick, #follow-method { max-width: 100%; min-width: 0; }
-    .follow-back { display: block; margin-top: 4px; max-width: 100%; font-size: 13px; }
+    .follow-fix { display: block; margin-top: 4px; width: 100%; min-width: 0; text-overflow: ellipsis; font-size: 13px; }
     .follow-sum { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin: 10px 0; font-size: 15px; }
     .follow-sum .num, .follow-list .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .follow-list { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; font-size: 14px; margin: 6px 0 4px 14px; }
+    .follow-list > span { min-width: 0; }
+    .follow-list { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; font-size: 14px; margin: 6px 0 4px 14px; }
     .follow-group summary { cursor: pointer; padding: 6px 0; display: flex; justify-content: space-between; gap: 12px; }
     .follow-group summary .num { font-variant-numeric: tabular-nums; }
     /* pages: a menu button, and the list of pages slides out from the left */

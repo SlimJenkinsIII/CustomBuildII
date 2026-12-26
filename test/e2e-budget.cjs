@@ -91,26 +91,24 @@ server.listen(0, async () => {
   const feb6 = await page.locator('#follow-pick option', { hasText: 'Feb 6, 2026' }).getAttribute('value');
   await page.selectOption('#follow-pick', feb6);
   const sum = (await page.textContent('#follow-sum')).replace(/\s+/g, ' ');
-  check('the first paycheck: $400 went to savings, $25 was spent, the rest is still there, and it adds up', (await page.textContent('#follow-held')) === '$2,675' && (await page.textContent('#follow-spent')) === '$25' && /\$400 Chase Checkings \(1044\) → Chase Savings \(8527\)/.test(await page.textContent('#tie-follow')), sum);
+  check('the first paycheck: $400 went to savings, $25 was spent, the rest is still there, and it adds up', (await page.textContent('#follow-held')) === '$2,275' && (await page.textContent('#follow-savings')) === '$400' && (await page.textContent('#follow-spent')) === '$25' && /\$400 Chase Checkings \(1044\) → Chase Savings \(8527\)/.test(await page.textContent('#tie-follow')), sum);
   await page.locator('#tie-follow details summary').first().click();
   check('each kind of spending opens to the items', /CHIPOTLE/.test(await page.textContent('#tie-follow')));
   await page.selectOption('#follow-method', 'lifo');
-  check('LIFO can be chosen', (await page.textContent('#follow-held')) === '$2,675' && /LIFO: each account spends its newest money first/.test(await page.textContent('#tie-follow')));
+  check('LIFO can be chosen', (await page.textContent('#follow-held')) === '$2,275' && (await page.textContent('#follow-savings')) === '$400' && /LIFO: each account spends its newest money first/.test(await page.textContent('#tie-follow')));
 
-  // paid back: the bonus covered a $600 bar tab, friends paid $450 back; link it, and only $150 counts as spent
-  await page.setInputFiles('#file', [write('Chase1044_more.CSV', HEAD + line('02/21/2026', 'VEGAS BAR TAB', -600) + line('02/23/2026', 'ZELLE FROM PAT', 450))]);
-  await page.waitForFunction(() => /Added 2 transactions/.test(document.getElementById('status').textContent), null, { timeout: 15000 });
+  // paid back: the bonus covered a $600 bar tab and two friends sent money back. Nothing is coded or linked: it offsets by itself
+  await page.setInputFiles('#file', [write('Chase1044_more.CSV', HEAD + line('02/21/2026', 'VEGAS BAR TAB', -600) + line('02/23/2026', 'ZELLE FROM PAT', 200) + line('02/24/2026', 'ZELLE FROM SAM', 250))]);
+  await page.waitForFunction(() => /Added 3 transactions/.test(document.getElementById('status').textContent), null, { timeout: 15000 });
   await page.click('#menu-btn'); await page.click('#tab-tie');
-  const bonusId = await page.locator('#follow-pick option', { hasText: 'Feb 20, 2026' }).getAttribute('value');
-  await page.selectOption('#follow-pick', bonusId); await page.selectOption('#follow-method', 'lifo');
-  await page.locator('#tie-follow details summary').first().click();
-  const pickBack = page.locator('#tie-follow select.follow-back').first();
-  const zelle = await pickBack.locator('option', { hasText: 'ZELLE FROM PAT' }).getAttribute('value');
-  await pickBack.selectOption(zelle);
-  await page.waitForFunction(() => document.getElementById('follow-back'));
-  check('linking the repayment: it shows as paid back, and only the rest counts as spent', (await page.textContent('#follow-back')) === '−$450' && (await page.textContent('#follow-net')) === '$150', `${await page.textContent('#follow-back')} / ${await page.textContent('#follow-net')}`);
-  check('the paid-back money is followed: it is still held (in checking here), and it all adds up to the bonus', (await page.textContent('#follow-held')) === '$3,900', await page.textContent('#follow-sum'));
-  check('and it says how much is in savings now, and what was really spent', /In savings and investment accounts now: \$0\. Spent, after anything paid back: \$150\./.test(await page.textContent('#follow-savings')), await page.textContent('#follow-savings'));
+  await page.selectOption('#follow-pick', await page.locator('#follow-pick option', { hasText: 'Feb 20, 2026' }).getAttribute('value')); await page.selectOption('#follow-method', 'lifo');
+  const txt = async sel => (await page.textContent(sel)).replace(/\s+/g, ' ');
+  check('two friends paying back one tab offset it with nothing coded or linked', (await txt('#follow-spent')) === '$150' && (await txt('#follow-held')) === '$3,900' && /\$600 less \$450 paid back/.test(await txt('#follow-sum')), await txt('#follow-sum'));
+  check('the spending itself is shown net', /VEGAS BAR TAB[^$]*\$600 less \$450 paid back\$150/.test(await txt('#tie-follow')), await txt('#tie-follow'));
+  check('and the repayments are listed as matched', /Repayments: 2 matched/.test(await txt('#follow-people')), (await txt('#follow-people')).slice(0, 80));
+  await page.locator('#follow-people summary').click();
+  await page.locator('#follow-people .follow-fix').last().selectOption('');
+  check('a wrong match can be undone', (await txt('#follow-spent')) === '$400' && /Repayments: 1 matched/.test(await txt('#follow-people')), `${await txt('#follow-spent')} ${(await txt('#follow-people')).slice(0, 60)}`);
 
   check('no errors', problems.length === 0, JSON.stringify(problems));
   await browser.close(); server.close();

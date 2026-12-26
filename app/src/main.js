@@ -12,7 +12,7 @@ import { parseAccess, checkCode, fingerprint, ACCESS_FLAG } from './gate.js';
 import { createSyncClient, newSyncKeys, cleanKeys, pairingCode, parsePairingCode, planSync, SYNC_ORIGIN } from './sync.js';
 import { suggestPairs, applyMatchup, cleanMerged } from './matchup.js';
 import { hasKids, SOURCE_ROLES, ACCOUNT_TYPES, typeOf, roleOfType, FAMILIES, DEFAULT_OF_FAMILY, familyOf, familyForFormat, accountKeysOfFamily, last4Of, isCustomSource, applyAccountList, usedCodes, parentAccounts, ghostAccounts, CATEGORIES, SOURCE_ACCOUNTS, codeLabel, sourceLabel, applyTripNames, selectableCategories, applyCoding, setCode, cleanCoding, codingList, applyNames, setName, cleanNames, applyCustoms, cleanCustoms, parentOf, addAccount, repairHeaders, ADD_KINDS, moveAccount, cleanParents, applyParents, depthOf, headersAbove, organizeAssets, SECTIONS, removeSub, setMatch, customRules, applyRemoved, cleanRemoved, removeAccount, restoreAccount, removeTargets, removedList, resolveCategory, isRemoved, migrateCategory, MAX_TRIPS } from './categories.js';
-import { traceCash, deposits, repayments } from './trace.js';
+import { traceCash, deposits, repayments, fromPerson } from './trace.js';
 import { readPaychecks, cleanPay, monthlyTakeHome, monthIncome, PAY_EVERY, DEFAULT_401K_LIMIT } from './paycheck.js';
 import { weekSummary, weeklyRunning, monthSummary, startOfWeek, addDays, daysBetween, monthOf, plannedFreeCash, validatePlan } from './budget.js';
 import { asOfDate, monthPace, habits, attention, coverage, monthlyMatrix, completeWeeks, periodWindow, periodTotals, compareTotals, cumulativeSeries, categoryBreakdownRange, topPurchasesRange, diningOutRange, staleAccounts, defaultMonth } from './insights.js';
@@ -1640,57 +1640,54 @@ function renderFollow() {
   const how = h('select', { id: 'follow-method', 'aria-label': 'Which money is spent first', onchange: e => { f.method = e.target.value; renderFollow(); } },
     h('option', { value: 'fifo', text: 'FIFO: oldest money spent first', selected: f.method === 'fifo' }),
     h('option', { value: 'lifo', text: 'LIFO: newest money spent first', selected: f.method === 'lifo' }));
-  const repaid = repayments(state.txs, { roles, categoryGroup: id => CATEGORIES[id]?.group, links: state.repayLinks });
+  // Repayments are worked out by themselves and taken off what they paid back; the list at the bottom lets you correct one.
+  const tripNo = id => CATEGORIES[id]?.slot || 0;
+  const repaid = repayments(state.txs, { roles, categoryGroup: id => CATEGORIES[id]?.group, links: state.repayLinks, trip: tripNo, label: id => (CATEGORIES[id] ? codeLabel(id) : '') });
   const r = traceCash(state.txs, { roles, opening: eff(), sources: [f.id], method: f.method, repaid });
-  // money-in lines that could be a repayment for a given spending: after it, within 90 days, not a transfer
-  const ins = state.txs.filter(t => t.cents > 0 && (roles[t.account] ?? 'asset') === 'asset' && t.category !== 'transfer' && t.transfer !== 'matched');
-  const backFor = new Map();
-  for (const [rid, xs] of repaid) for (const x of xs) backFor.set(x.spend.id, [...(backFor.get(x.spend.id) ?? []), { rid, cents: x.cents }]);
-  const linkPick = tx => {
-    const after = ins.filter(t => t.date >= tx.date && (Date.parse(t.date) - Date.parse(tx.date)) / 86400000 <= 90 && t.id !== f.id).slice(0, 400)
-      .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 25);
-    if (!after.length) return null;
-    const mine = Object.entries(state.repayLinks).filter(([, sid]) => sid === tx.id).map(([rid]) => rid);
-    return h('select', { class: 'follow-back', 'aria-label': `Paid back for ${tx.description}`, onchange: e => {
-      const links = Object.fromEntries(Object.entries(state.repayLinks).filter(([, sid]) => sid !== tx.id));
-      if (e.target.value) links[e.target.value] = tx.id;
-      state.repayLinks = links; markDirty(); renderFollow();
-    } }, h('option', { value: '', text: mine.length ? 'Not paid back' : 'Paid back? Pick the repayment' }),
-      after.map(t => h('option', { value: t.id, selected: mine.includes(t.id), text: `${fmtFull(t.date)} · ${t.description.slice(0, 30)} · ${money(t.cents)}` })));
-  };
   const savingsKinds = new Set(['savings', 'investment']);
   const name = a => SOURCE_ACCOUNTS[a]?.name ?? a;
   const label = cat => (cat && CATEGORIES[cat] ? codeLabel(cat) : 'Not sorted yet');
   const line = (text, cents, id) => [h('span', { text }), h('span', { class: 'num', id, text: money(cents) })];
-  // groups by category, biggest first, each opening to its items
-  const groups = (items, catOf, itemText, idp, extra = () => null) => {
+  // net spending by account, biggest first; a trip's accounts are one line, so everything about Vegas offsets in one place
+  const keyOf = tx => (tripNo(tx.category) ? `vac${tripNo(tx.category)}` : tx.category ?? '');
+  const bought = () => {
     const by = new Map();
-    for (const x of items) { const k = catOf(x) ?? ''; if (!by.has(k)) by.set(k, []); by.get(k).push(x); }
-    return [...by].map(([k, xs]) => [k, xs, xs.reduce((n, x) => n + x.cents, 0)]).sort((a, b) => b[2] - a[2]).map(([k, xs, sum]) =>
-      h('details', { class: 'follow-group' }, h('summary', {}, h('span', { text: label(k || null) }), h('span', { class: 'num', text: money(sum) })),
-        h('div', { class: 'follow-list' }, xs.sort((a, b) => b.cents - a.cents).flatMap(x => [h('span', {}, itemText(x), extra(x)), h('span', { class: 'num', text: money(x.cents) })]))));
+    for (const x of r.net) by.set(keyOf(x.tx), [...(by.get(keyOf(x.tx)) ?? []), x]);
+    const total = (xs, k) => xs.reduce((n, x) => n + x[k], 0);
+    return [...by].sort((a, b) => total(b[1], 'cents') - total(a[1], 'cents')).map(([k, xs]) => h('details', { class: 'follow-group' },
+      h('summary', {}, h('span', { text: label(k || null) + (total(xs, 'back') ? ` (${money(total(xs, 'gross'))} less ${money(total(xs, 'back'))} paid back)` : '') }), h('span', { class: 'num', text: money(total(xs, 'cents')) })),
+      h('div', { class: 'follow-list' }, xs.sort((a, b) => b.gross - a.gross).flatMap(x => line(`${fmtFull(x.tx.date)} · ${x.tx.description.slice(0, 50)} · ${name(x.tx.account)}${x.back ? ` · ${money(x.gross)} less ${money(x.back)} paid back` : ''}`, x.cents)))));
+  };
+  // every repayment since the deposit, matched or not, with what it was matched to; changing one is remembered
+  const people = state.txs.filter(t => t.date >= src.date && t.id !== f.id && (repaid.has(t.id) || state.repayLinks[t.id] || fromPerson(t))).sort((a, b) => a.date.localeCompare(b.date));
+  const loose = people.filter(t => !repaid.has(t.id) && state.repayLinks[t.id] !== 'none');
+  const fix = t => {
+    const now = repaid.get(t.id)?.[0]?.spend.id ?? '', days = s2 => Math.abs(Date.parse(s2.date) - Date.parse(t.date)) / 86400000;
+    const could = state.txs.filter(x => x.cents < 0 && x.category !== 'transfer' && x.transfer !== 'matched' && (x.id === now || days(x) <= 90)).sort((a, b) => (b.id === now) - (a.id === now) || a.cents - b.cents).slice(0, 60);
+    return h('select', { class: 'follow-fix', 'aria-label': `What ${t.description} paid back`, onchange: e => { state.repayLinks = { ...state.repayLinks, [t.id]: e.target.value || 'none' }; markDirty(); renderFollow(); } },
+      h('option', { value: '', text: 'Not a repayment', selected: !now }),
+      could.map(x => h('option', { value: x.id, selected: x.id === now, text: `${fmtFull(x.date)} · ${x.description.slice(0, 32)} · ${money(x.cents)}` })));
   };
   const T = r.totals;
+  const put = r.held.filter(x => savingsKinds.has(typeOf(x.account))).reduce((n, x) => n + x.cents, 0);
   fill(box,
     h('div', { class: 'card-head' }, h('h2', { id: 'follow-title', text: 'Follow the money' })),
-    h('p', { class: 'sub', text: 'Pick a deposit and see where every dollar of it went. Money moved between your accounts keeps its tag, and a card payment is followed through to the charges it paid off.' }),
+    h('p', { class: 'sub', text: 'Pick a deposit and see where every dollar of it went. Money people paid you back is taken off what you spent.' }),
     h('div', { class: 'row-form' }, pick, how),
     h('p', { style: 'margin:12px 0 0;font-weight:600', text: `${money(r.total)} from ${src.description.slice(0, 50)} on ${fmtFull(src.date)}` }),
     h('div', { class: 'follow-sum', id: 'follow-sum' },
-      line('Still in your accounts', T.held, 'follow-held'),
-      line('Spent', T.spent, 'follow-spent'),
-      line('Paid off on cards', T.cards, 'follow-cards'),
-      T.paidBack ? [h('span', { text: 'Paid back to you (it came back, so it isn’t spent)' }), h('span', { class: 'num', id: 'follow-back', text: `−${money(T.paidBack)}` })] : [],
-      T.paidBack ? line('Spent, after being paid back', T.netSpent, 'follow-net') : [],
+      line('Now in savings and investments', put, 'follow-savings'),
+      line(T.paidBack ? `Spent (${money(T.spentGross)} less ${money(T.paidBack)} paid back)` : 'Spent', T.netSpent, 'follow-spent'),
+      line('Still in checking and Venmo', T.held - put, 'follow-held'),
       T.transit ? line('In transit (the other side of a transfer isn’t imported)', T.transit, 'follow-transit') : [],
       T.cardCredit ? line('Paid ahead on a card (a credit there)', T.cardCredit, 'follow-credit') : []),
-    (() => { const sv = r.held.filter(x => savingsKinds.has(typeOf(x.account))).reduce((n, x) => n + x.cents, 0);
-      return h('p', { class: 'note', id: 'follow-savings', text: `In savings and investment accounts now: ${money(sv)}. Spent, after anything paid back: ${money(T.netSpent)}.` }); })(),
-    r.held.length ? [h('h3', { class: 'set-h', text: 'Still in your accounts' }), h('div', { class: 'follow-list' }, r.held.sort((a, b) => b.cents - a.cents).flatMap(x => line(name(x.account), x.cents)))] : [],
-    r.spent.length ? [h('h3', { class: 'set-h', text: 'Spent' }), ...groups(r.spent, x => x.tx.category, x => `${fmtFull(x.tx.date)} · ${x.tx.description.slice(0, 50)} · ${name(x.tx.account)}${backFor.has(x.tx.id) ? ` · paid back ${money(backFor.get(x.tx.id).reduce((n, b) => n + b.cents, 0))}` : ''}`, null, x => linkPick(x.tx))] : [],
-    r.paidBack.length ? [h('h3', { class: 'set-h', text: 'Paid back to you' }), h('div', { class: 'follow-list', id: 'follow-back-list' }, r.paidBack.flatMap(x => line(`${fmtFull(x.tx.date)} · ${x.tx.description.slice(0, 40)} · for ${x.spend.description.slice(0, 30)}`, x.cents)))] : [],
-    r.cards.length ? [h('h3', { class: 'set-h', text: 'Paid off on cards: what those charges were' }), ...groups(r.cards, x => x.charge.category, x => `${fmtFull(x.charge.date)} · ${x.charge.description.slice(0, 44)} · ${name(x.card)}, paid ${fmtFull(x.paidOn)}${backFor.has(x.charge.id) ? ` · paid back ${money(backFor.get(x.charge.id).reduce((n, b) => n + b.cents, 0))}` : ''}`, null, x => linkPick(x.charge))] : [],
+    r.held.length ? [h('h3', { class: 'set-h', text: 'Where it is now' }), h('div', { class: 'follow-list' }, r.held.sort((a, b) => b.cents - a.cents).flatMap(x => line(name(x.account), x.cents)))] : [],
+    r.net.length ? [h('h3', { class: 'set-h', text: 'What it was spent on' }), ...bought()] : [],
     r.transit.length ? [h('h3', { class: 'set-h', text: 'In transit' }), h('div', { class: 'follow-list' }, r.transit.flatMap(x => line(`${fmtFull(x.tx.date)} · ${x.tx.description.slice(0, 50)}`, x.cents)))] : [],
+    people.length ? h('details', { class: 'follow-group', id: 'follow-people', open: !!f.people, ontoggle: e => { f.people = e.target.open; } },
+      h('summary', {}, h('span', { text: `Repayments: ${people.filter(t => repaid.has(t.id)).length} matched${loose.length ? `, ${loose.length} not matched` : ''}` })),
+      h('p', { class: 'note', text: 'What people sent you since this deposit and what each one was taken off. If one is wrong, change it here.' }),
+      h('div', { class: 'follow-list' }, [...loose, ...people.filter(t => !loose.includes(t))].flatMap(t => [h('span', {}, `${fmtFull(t.date)} · ${t.description.slice(0, 50)}`, fix(t)), h('span', { class: 'num', text: money(t.cents) })]))) : null,
     r.moves.length ? h('p', { class: 'note', text: 'Moved between your accounts along the way: ' + r.moves.map(m => `${money(m.cents)} ${name(m.from)} → ${name(m.to)} (${fmtFull(m.date)})`).join('; ') + '.' }) : null,
     h('p', { class: 'note', text: f.method === 'fifo'
       ? 'FIFO: each account spends the money it has had longest first, so a deposit is only drawn on once older money is used up.'

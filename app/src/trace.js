@@ -12,33 +12,66 @@
 // All money is integer cents. Every trace adds up exactly to the deposit it follows.
 
 const OPENING = 'opening';
-const SPENDING = new Set(['fixed', 'subscriptions', 'free', 'onetime', 'vacation', 'other']);
-const MATCH_DAYS = 90;
+const NOT_SPENDING = new Set(['income', 'system', 'header']);
+const LEISURE = new Set(['free', 'onetime', 'vacation']);
+const BIG = 10000;                             // $100: big enough that you probably covered other people
 const day = iso => Math.round(Date.parse(iso + 'T00:00:00Z') / 86400000);
+const FILLER = new Set(['from', 'with', 'your', 'that', 'this', 'thanks', 'thank', 'venmo', 'zelle', 'cash', 'payment', 'transfer', 'food', 'money', 'share', 'split', 'back']);
+const wordsOf = text => String(text ?? '').toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !/^\d+$/.test(w) && !FILLER.has(w));
 
-// Which money-in lines pay back which spending. links: { [repaymentId]: spendingId } chosen by hand. Otherwise money in that is coded
-// to a spending account (a friend's Venmo coded to Restaurants or to your Vegas trip) pays back the most recent spending in that
-// account, up to 90 days before, as far as it goes. Returns Map repaymentId -> [{ spend, cents }].
-export function repayments(txs, { roles, categoryGroup, links = {} }) {
+// Money a person sent you: a Venmo payment to you, or a Zelle, Cash App or PayPal deposit.
+export const fromPerson = t => t.cents > 0 && t.transfer !== 'matched'
+  && (t.account === 'venmo' ? !/^VENMO TRANSFER/i.test(t.description ?? '') : /zelle|cash app|paypal/i.test(t.description ?? ''));
+
+// Which money-in lines pay back which spending. In this order, each spending taking repayments only up to what it cost:
+//   hand     you said so. links: { [repaymentId]: spendingId | 'none' } ('none' = this is not a repayment)
+//   account  the money in is coded to the same account as the spending (Restaurants, a Due from friends account ...)
+//   trip     it is coded to the same trip, whichever of the trip's accounts either one is in
+//   guess    a person sent it and it isn't coded to anything telling: matched to what you covered, by the words of the note, by being
+//            an even share of the bill, or by being soon after a big outing. No evidence, no match.
+// trip(category) gives a trip's number (0 or undefined for none); label(category) its words, trip name included.
+// Returns Map repaymentId -> [{ spend, cents, how }].
+export function repayments(txs, { roles, categoryGroup, links = {}, trip = () => 0, label = () => '' }) {
   const isAsset = a => (roles[a] ?? 'asset') === 'asset';
-  const byId = new Map(txs.map(t => [t.id, t]));
-  const left = new Map();                      // spending id -> cents not yet paid back
-  const spendOf = t => (t.cents < 0 && t.category !== 'transfer' && t.transfer !== 'matched' ? -t.cents : 0);
-  for (const t of txs) if (spendOf(t)) left.set(t.id, spendOf(t));
+  const spends = txs.filter(t => t.cents < 0 && t.category !== 'transfer' && t.transfer !== 'matched');
+  const byId = new Map(spends.map(t => [t.id, t]));
+  const left = new Map(spends.map(t => [t.id, -t.cents]));       // what has not been paid back yet
   const out = new Map();
-  const give = (r, s, cents) => { if (cents <= 0) return; out.set(r.id, [...(out.get(r.id) ?? []), { spend: s, cents }]); left.set(s.id, left.get(s.id) - cents); };
-  const ins = txs.filter(t => t.cents > 0 && isAsset(t.account) && t.category !== 'transfer' && t.transfer !== 'matched').sort((a, b) => a.date.localeCompare(b.date));
-  // chosen by hand first
-  for (const r of ins) {
-    const s = byId.get(links[r.id]);
-    if (s && left.get(s.id) > 0) give(r, s, Math.min(r.cents, left.get(s.id)));
+  const given = r => (out.get(r.id) ?? []).reduce((n, x) => n + x.cents, 0);
+  const give = (r, s, how) => {
+    const cents = Math.min(r.cents - given(r), left.get(s.id));
+    if (cents <= 0) return;
+    out.set(r.id, [...(out.get(r.id) ?? []), { spend: s, cents, how }]); left.set(s.id, left.get(s.id) - cents);
+  };
+  const ins = txs.filter(t => t.cents > 0 && isAsset(t.account) && t.transfer !== 'matched' && links[t.id] !== 'none' && (t.category !== 'transfer' || fromPerson(t)))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const gap = (r, s) => day(r.date) - day(s.date);                 // days from the spending to the repayment
+  const nearest = (r, ok) => spends.filter(s => left.get(s.id) > 0 && ok(s)).sort((a, b) => Math.abs(gap(r, a)) - Math.abs(gap(r, b)) || a.cents - b.cents);
+
+  for (const r of ins) if (byId.has(links[r.id])) give(r, byId.get(links[r.id]), 'hand');
+  const auto = ins.filter(r => !links[r.id]);
+  const telling = r => !NOT_SPENDING.has(categoryGroup(r.category)) && r.category !== 'review' && categoryGroup(r.category) !== 'other';
+  for (const r of auto) if (telling(r)) for (const s of nearest(r, x => x.category === r.category && gap(r, x) >= 0 && gap(r, x) <= 90)) give(r, s, 'account');
+  for (const r of auto) {
+    const n = trip(r.category);
+    if (n) for (const s of nearest(r, x => trip(x.category) === n && gap(r, x) >= -30 && gap(r, x) <= 180).sort((a, b) => a.cents - b.cents)) give(r, s, 'trip');
   }
-  for (const r of ins) {
-    if (links[r.id] || !SPENDING.has(categoryGroup(r.category))) continue;
-    let need = r.cents - (out.get(r.id) ?? []).reduce((n, x) => n + x.cents, 0);
-    const before = txs.filter(s => left.get(s.id) > 0 && s.category === r.category && s.date <= r.date && day(r.date) - day(s.date) <= MATCH_DAYS)
-      .sort((a, b) => b.date.localeCompare(a.date));
-    for (const s of before) { if (need <= 0) break; const n = Math.min(need, left.get(s.id)); give(r, s, n); need -= n; }
+  for (const r of auto) {
+    if (!fromPerson(r) || telling(r) || given(r) || /^income_(paycheck|bonus)$/.test(r.category)) continue;
+    const said = new Set(wordsOf((r.description ?? '').includes(':') ? r.description.slice(r.description.indexOf(':') + 1) : ''));
+    let best = null, bestScore = 0;
+    for (const s of spends) {
+      const g = gap(r, s), cost = -s.cents;
+      if (left.get(s.id) < r.cents || g < -7 || g > 60) continue;
+      const group = categoryGroup(s.category), soon = g >= 0 && g <= 30;
+      const word = wordsOf(`${s.description} ${label(s.category)}`).some(w => said.has(w));
+      const outing = LEISURE.has(group) || s.category === 'review';
+      let even = false;
+      for (let n = 2; n <= 12; n++) if (Math.abs(cost / n - r.cents) <= 50) even = true;
+      const score = (word ? 200 : 0) + (outing && soon && even && cost >= 3000 ? 80 : 0) + (outing && soon && cost >= BIG ? 60 : 0);
+      if (score && score - Math.abs(g) > bestScore) { best = s; bestScore = score - Math.abs(g); }
+    }
+    if (best) give(r, best, 'guess');
   }
   return out;
 }
@@ -140,18 +173,21 @@ export function traceCash(txs, { roles, opening = { date: '1900-01-01', balances
   }
 
   // How much of each tag is the followed deposit's. A repayment's tag is the deposit's in the share the deposit paid for that spending.
-  const memo = new Map();
-  const share = (origin, depth = 0) => {
-    if (follow.has(origin)) return 1;
-    if (!origin.startsWith('back:') || depth > 8) return 0;
-    if (memo.has(origin)) return memo.get(origin);
-    const m = paidBy.get(origin.slice(5));
-    let total = 0, mine = 0;
-    if (m) for (const [o, c] of m) { total += c; mine += c * share(o, depth + 1); }
-    const v = total ? mine / total : 0;
-    memo.set(origin, v);
-    return v;
-  };
+  // The money friends sent back can itself help pay the card bill the tab was on, so a share can depend on itself: the shares are worked
+  // out together, repeating until they settle.
+  const shares = new Map();
+  const share = origin => (follow.has(origin) ? 1 : shares.get(origin) ?? 0);
+  const backs = [...new Set(ev.back.map(e => e.spend.id))].filter(id => paidBy.has(id));
+  for (let pass = 0, moved = 1; pass < 5000 && moved > 1e-12; pass++) {
+    moved = 0;
+    for (const id of backs) {
+      let total = 0, mine = 0;
+      for (const [o, c] of paidBy.get(id)) { total += c; mine += c * share(o); }
+      const v = total ? mine / total : 0;
+      moved = Math.max(moved, Math.abs(v - share(`back:${id}`)));
+      shares.set(`back:${id}`, v);
+    }
+  }
   const exact = slices => slices.reduce((n, s) => n + s.cents * share(s.origin), 0);
   const total = txs.filter(t => follow.has(t.id)).reduce((n, t) => n + t.cents, 0);
 
@@ -165,8 +201,8 @@ export function traceCash(txs, { roles, opening = { date: '1900-01-01', balances
   for (const e of ev.back) add('back', e, exact(e.slices));
   for (const [account, q] of lots) add('held', { account }, exact(q));
   for (const it of items) it.cents = Math.round(it.raw);
-  const net = k => items.filter(i => i.kind === k).reduce((n, i) => n + i.cents, 0);
-  const sumNow = () => net('spent') + net('cards') + net('transit') + net('cardCredit') + net('held') - net('back');
+  const netOf = k => items.filter(i => i.kind === k).reduce((n, i) => n + i.cents, 0);
+  const sumNow = () => netOf('spent') + netOf('cards') + netOf('transit') + netOf('cardCredit') + netOf('held') - netOf('back');
   const drift = total - sumNow();
   if (drift && items.length) { const big = items.filter(i => i.kind !== 'back').sort((a, b) => b.raw - a.raw)[0]; if (big) big.cents += drift; }
 
@@ -178,8 +214,15 @@ export function traceCash(txs, { roles, opening = { date: '1900-01-01', balances
   const paidBack = pick('back').map(i => ({ tx: i.x.tx, spend: i.x.spend, cents: i.cents }));
   const moves = ev.moves.map(m => ({ from: m.from, to: m.to, date: m.date, cents: Math.round(exact(m.slices)) })).filter(m => m.cents > 0);
   const sum = a => a.reduce((n, x) => n + x.cents, 0);
-  const T = { held: sum(held), spentGross: sum(spent) + sum(cards), paidBack: sum(paidBack), transit: sum(transit), cardCredit: net('cardCredit') };
-  return { total, method, held, spent, cards, transit, paidBack, moves, cardCredit: T.cardCredit,
+  // Spending with what came back taken off: one line per purchase, whether it was paid in cash or through a card bill.
+  const buys = new Map();
+  const buy = (tx, k, cents) => { const b = buys.get(tx.id) ?? { tx, gross: 0, back: 0 }; b[k] += cents; buys.set(tx.id, b); };
+  for (const x of spent) buy(x.tx, 'gross', x.cents);
+  for (const x of cards) buy(x.charge, 'gross', x.cents);
+  for (const x of paidBack) buy(x.spend, 'back', x.cents);
+  const net = [...buys.values()].map(b => ({ ...b, cents: b.gross - b.back }));
+  const T = { held: sum(held), spentGross: sum(spent) + sum(cards), paidBack: sum(paidBack), transit: sum(transit), cardCredit: netOf('cardCredit') };
+  return { total, method, held, spent, cards, net, transit, paidBack, moves, cardCredit: T.cardCredit,
     totals: { ...T, spent: sum(spent), cards: sum(cards), netSpent: T.spentGross - T.paidBack } };
 }
 

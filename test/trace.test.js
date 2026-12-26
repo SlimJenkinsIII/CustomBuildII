@@ -76,11 +76,43 @@ test('being paid back: the repayment is the same money coming home, so it is not
   assert.equal(plain.totals.netSpent, 60000);
 });
 
-test('a repayment coded as Reimbursements is linked by hand', () => {
-  const lines = VEGAS.map(x => (x.id === 'friends' ? { ...x, category: 'income_other' } : x));
-  assert.equal(repayments(lines, { roles: ROLES2, categoryGroup: GROUP }).size, 0);              // not linked by itself
-  const repaid = repayments(lines, { roles: ROLES2, categoryGroup: GROUP, links: { friends: 'tab' } });
-  assert.equal(traceCash(lines, { roles: ROLES2, sources: ['bonus'], method: 'lifo', repaid }).totals.paidBack, 45000);
+const SLOT = c => Number(/^vac(\d)_/.exec(c)?.[1] ?? 0);
+const G2 = c => (/^vac/.test(c) ? 'vacation' : { save_ar: 'savings', review: 'system', transfer: 'system', income_other: 'income', fixed_rent: 'fixed' }[c] ?? 'free');
+const two = (spend, back, extra = {}) => [t('tab', extra.account ?? 'chk', '2026-05-16', -60000, spend, { description: 'CLUB LV' }),
+  t('a', 'venmo', '2026-05-18', 15000, back, { description: `FROM PAT DOE: ${extra.note ?? 'thx'}` }), t('b', 'venmo', '2026-05-19', 20000, back, { description: `FROM SAM ROE: ${extra.note ?? 'thx'}` })];
+const total = m => [...m.values()].flat().reduce((n, x) => n + x.cents, 0);
+
+test('friends paying you back are matched however the money was coded, several to one tab', () => {
+  const opt = { roles: { ...ROLES2, card: 'liability' }, categoryGroup: G2, trip: SLOT };
+  for (const [spend, back, how] of [['free_alcohol', 'free_alcohol', 'account'], ['save_ar', 'save_ar', 'account'], ['vac1_food', 'vac1_entertainment', 'trip'],
+    ['free_alcohol', 'review', 'guess'], ['vac1_food', 'income_other', 'guess'], ['free_alcohol', 'transfer', 'guess']]) {
+    for (const account of ['chk', 'card']) {
+      const m = repayments(two(spend, back, { account }), opt);
+      assert.equal(total(m), 35000, `${spend} / ${back} / ${account}`);
+      assert.ok([...m.values()].flat().every(x => x.how === how && x.spend.id === 'tab'), `${spend} / ${back}`);
+    }
+  }
+});
+
+test('the note decides between two outings, and nothing is matched without a reason or beyond what was spent', () => {
+  const opt = { roles: ROLES2, categoryGroup: G2, trip: SLOT, label: c => (SLOT(c) ? '7130 Vegas · Food' : c) };
+  const both = [t('tab', 'chk', '2026-05-10', -60000, 'vac1_food', { description: 'CLUB' }), t('sushi', 'chk', '2026-05-17', -30000, 'free_restaurants', { description: 'SUSHI BAR' })];
+  assert.equal(repayments([...both, t('a', 'venmo', '2026-05-18', 12000, 'review', { description: 'FROM PAT: vegas!!' })], opt).get('a')[0].spend.id, 'tab');
+  assert.equal(repayments([t('gum', 'chk', '2026-05-17', -500, 'free_shopping'), t('a', 'venmo', '2026-05-18', 4000, 'review', { description: 'FROM PAT: hi' })], opt).size, 0);
+  assert.equal(repayments([t('rent', 'chk', '2026-05-17', -150000, 'fixed_rent'), t('a', 'venmo', '2026-05-18', 4000, 'review', { description: 'FROM PAT: hi' })], opt).size, 0);   // rent isn't an outing
+  assert.equal(total(repayments([both[0], t('a', 'venmo', '2026-05-18', 90000, 'vac1_food', { description: 'FROM PAT' })], opt)), 60000);
+  assert.equal(repayments([both[0], t('pay', 'chk', '2026-05-18', 20000, 'review', { description: 'ACME PAYROLL' })], opt).size, 0);   // not from a person
+});
+
+test('your own choice wins: linked to something else, or not a repayment at all', () => {
+  const lines = [...two('free_alcohol', 'review'), t('hotel', 'chk', '2026-05-15', -40000, 'vac1_lodging')];
+  const m = repayments(lines, { roles: ROLES2, categoryGroup: G2, trip: SLOT, links: { a: 'hotel', b: 'none' } });
+  assert.deepEqual([...m].map(([id, xs]) => [id, xs[0].spend.id, xs[0].how]), [['a', 'hotel', 'hand']]);
+});
+
+test('spending is shown net, one line per purchase', () => {
+  const r = traceCash(VEGAS, { roles: ROLES2, sources: ['bonus'], method: 'lifo', repaid: repayments(VEGAS, { roles: ROLES2, categoryGroup: GROUP }) });
+  assert.deepEqual(r.net.map(x => [x.tx.id, x.gross, x.back, x.cents]), [['tab', 60000, 45000, 15000]]);
 });
 
 test('a repayment for something only partly paid by the deposit comes back only in that share', () => {
@@ -89,4 +121,15 @@ test('a repayment for something only partly paid by the deposit comes back only 
   const r = traceCash(VEGAS, { roles: ROLES2, opening: { date: '2026-04-30', balances: { 'src:chk': 100000 } }, sources: ['bonus'], method: 'fifo', repaid });
   assert.equal(r.totals.paidBack, 0); assert.equal(r.totals.spentGross, 0);
   assert.equal(adds(r), 500000);
+});
+
+test('repaid money that helps pay the same card bill is not lost in the loop: the whole tab and the whole repayment show', () => {
+  const lines = [t('pay', 'chk', '2026-05-15', 600000, 'income_bonus'), t('tab', 'card', '2026-05-17', -120000, 'free_alcohol'),
+    t('friends', 'chk', '2026-05-20', 80000, 'free_alcohol'),
+    t('bill', 'chk', '2026-06-05', -120000, 'transfer', { transfer: 'matched', pairId: 'paid' }), t('paid', 'card', '2026-06-05', 120000, 'transfer', { transfer: 'matched', pairId: 'bill' })];
+  const roles = { chk: 'asset', card: 'liability' };
+  for (const method of ['fifo', 'lifo']) {
+    const r = traceCash(lines, { roles, sources: ['pay'], method, repaid: repayments(lines, { roles, categoryGroup: GROUP }) });
+    assert.deepEqual([r.totals.spentGross, r.totals.paidBack, r.totals.netSpent, r.totals.held], [120000, 80000, 40000, 560000], method);
+  }
 });

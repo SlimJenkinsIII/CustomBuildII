@@ -97,6 +97,21 @@ server.listen(0, async () => {
   await page.selectOption('#follow-method', 'lifo');
   check('LIFO can be chosen', (await page.textContent('#follow-held')) === '$2,675' && /LIFO: each account spends its newest money first/.test(await page.textContent('#tie-follow')));
 
+  // paid back: the bonus covered a $600 bar tab, friends paid $450 back; link it, and only $150 counts as spent
+  await page.setInputFiles('#file', [write('Chase1044_more.CSV', HEAD + line('02/21/2026', 'VEGAS BAR TAB', -600) + line('02/23/2026', 'ZELLE FROM PAT', 450))]);
+  await page.waitForFunction(() => /Added 2 transactions/.test(document.getElementById('status').textContent), null, { timeout: 15000 });
+  await page.click('#menu-btn'); await page.click('#tab-tie');
+  const bonusId = await page.locator('#follow-pick option', { hasText: 'Feb 20, 2026' }).getAttribute('value');
+  await page.selectOption('#follow-pick', bonusId); await page.selectOption('#follow-method', 'lifo');
+  await page.locator('#tie-follow details summary').first().click();
+  const pickBack = page.locator('#tie-follow select.follow-back').first();
+  const zelle = await pickBack.locator('option', { hasText: 'ZELLE FROM PAT' }).getAttribute('value');
+  await pickBack.selectOption(zelle);
+  await page.waitForFunction(() => document.getElementById('follow-back'));
+  check('linking the repayment: it shows as paid back, and only the rest counts as spent', (await page.textContent('#follow-back')) === '−$450' && (await page.textContent('#follow-net')) === '$150', `${await page.textContent('#follow-back')} / ${await page.textContent('#follow-net')}`);
+  check('the paid-back money is followed: it is still held (in checking here), and it all adds up to the bonus', (await page.textContent('#follow-held')) === '$3,900', await page.textContent('#follow-sum'));
+  check('and it says how much is in savings now, and what was really spent', /In savings and investment accounts now: \$0\. Spent, after anything paid back: \$150\./.test(await page.textContent('#follow-savings')), await page.textContent('#follow-savings'));
+
   check('no errors', problems.length === 0, JSON.stringify(problems));
   await browser.close(); server.close();
   console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');

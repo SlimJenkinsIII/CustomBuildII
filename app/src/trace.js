@@ -26,9 +26,12 @@ export const fromPerson = t => t.cents > 0 && t.transfer !== 'matched'
 // Which money-in lines pay back which spending. In this order, each spending taking repayments only up to what it cost:
 //   hand     you said so. links: { [repaymentId]: spendingId | 'none' } ('none' = this is not a repayment)
 //   account  the money in is coded to the same account as the spending (Restaurants, a Due from friends account ...)
+//   family   both are one-time accounts (a purchase in Furniture, the money back in One-time purchases)
 //   trip     it is coded to the same trip, whichever of the trip's accounts either one is in
 //   guess    a person sent it and it isn't coded to anything telling: matched to what you covered, by the words of the note, by being
-//            an even share of the bill, or by being soon after a big outing. No evidence, no match.
+//            an even share of the bill, or by being soon after a big outing. Money coded to Reimbursements, whoever sent it, is
+//            matched to a purchase of exactly that amount. No evidence, no match.
+// Where several purchases fit, one of exactly the same amount comes first, then the nearest in time.
 // trip(category) gives a trip's number (0 or undefined for none); label(category) its words, trip name included.
 // Returns Map repaymentId -> [{ spend, cents, how }].
 export function repayments(txs, { roles, categoryGroup, links = {}, trip = () => 0, label = () => '' }) {
@@ -43,18 +46,22 @@ export function repayments(txs, { roles, categoryGroup, links = {}, trip = () =>
     if (cents <= 0) return;
     out.set(r.id, [...(out.get(r.id) ?? []), { spend: s, cents, how }]); left.set(s.id, left.get(s.id) - cents);
   };
-  const ins = txs.filter(t => t.cents > 0 && isAsset(t.account) && t.transfer !== 'matched' && links[t.id] !== 'none' && (t.category !== 'transfer' || fromPerson(t)))
+  // (a refund onto a card counts too)
+  const ins = txs.filter(t => t.cents > 0 && t.transfer !== 'matched' && links[t.id] !== 'none' && (t.category !== 'transfer' || (isAsset(t.account) && fromPerson(t))))
     .sort((a, b) => a.date.localeCompare(b.date));
   const gap = (r, s) => day(r.date) - day(s.date);                 // days from the spending to the repayment
-  const nearest = (r, ok) => spends.filter(s => left.get(s.id) > 0 && ok(s)).sort((a, b) => Math.abs(gap(r, a)) - Math.abs(gap(r, b)) || a.cents - b.cents);
+  const exact = (r, s) => left.get(s.id) === r.cents;
+  const nearest = (r, ok) => spends.filter(s => left.get(s.id) > 0 && ok(s)).sort((a, b) => exact(r, b) - exact(r, a) || Math.abs(gap(r, a)) - Math.abs(gap(r, b)) || a.cents - b.cents);
 
   for (const r of ins) if (byId.has(links[r.id])) give(r, byId.get(links[r.id]), 'hand');
   const auto = ins.filter(r => !links[r.id]);
-  const telling = r => !NOT_SPENDING.has(categoryGroup(r.category)) && r.category !== 'review' && categoryGroup(r.category) !== 'other';
-  for (const r of auto) if (telling(r)) for (const s of nearest(r, x => x.category === r.category && gap(r, x) >= 0 && gap(r, x) <= 90)) give(r, s, 'account');
+  const telling = r => !NOT_SPENDING.has(categoryGroup(r.category)) && r.category !== 'review' && !/^other_/.test(r.category);   // interest and gains are not money back
+  for (const r of auto) if (telling(r)) for (const s of nearest(r, x => x.category === r.category && gap(r, x) >= 0 && gap(r, x) <= 365)) give(r, s, 'account');
+  for (const r of auto) if (categoryGroup(r.category) === 'onetime' && !given(r)) for (const s of nearest(r, x => categoryGroup(x.category) === 'onetime' && left.get(x.id) >= r.cents && gap(r, x) >= 0 && gap(r, x) <= 365).slice(0, 1)) give(r, s, 'family');
+  for (const r of auto) if (r.category === 'income_other' && r.cents >= 2000 && !given(r)) for (const s of nearest(r, x => exact(r, x) && gap(r, x) >= 0 && gap(r, x) <= 180).slice(0, 1)) give(r, s, 'guess');
   for (const r of auto) {
     const n = trip(r.category);
-    if (n) for (const s of nearest(r, x => trip(x.category) === n && gap(r, x) >= -30 && gap(r, x) <= 180).sort((a, b) => a.cents - b.cents)) give(r, s, 'trip');
+    if (n) for (const s of nearest(r, x => trip(x.category) === n && gap(r, x) >= -30 && gap(r, x) <= 180).sort((a, b) => exact(r, b) - exact(r, a) || a.cents - b.cents)) give(r, s, 'trip');
   }
   for (const r of auto) {
     if (!fromPerson(r) || telling(r) || given(r) || /^income_(paycheck|bonus)$/.test(r.category)) continue;
@@ -167,8 +174,11 @@ export function traceCash(txs, { roles, opening = { date: '1900-01-01', balances
     } else if (t.cents < 0) {
       queue(debts, t.account).push({ tx: t, cents: -t.cents });                                   // a card charge
     } else {
-      // a refund or an unmatched payment on a card: it pays off the oldest charges, with money we don't follow
-      payCard(t.account, [{ origin: 'other', cents: t.cents }], t);
+      // a refund or an unmatched payment on a card pays off the oldest charges. A refund carries the tags of what paid for the thing
+      // refunded; anything else is money we don't follow
+      let rest = t.cents;
+      const slices = (repaid.get(t.id) ?? []).map(b => { rest -= b.cents; const s = [{ origin: `back:${b.spend.id}`, cents: b.cents }]; ev.back.push({ tx: t, spend: b.spend, slices: s }); return s[0]; });
+      payCard(t.account, rest > 0 ? [...slices, { origin: 'other', cents: rest }] : slices, t);
     }
   }
 

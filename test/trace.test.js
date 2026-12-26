@@ -133,3 +133,27 @@ test('repaid money that helps pay the same card bill is not lost in the loop: th
     assert.deepEqual([r.totals.spentGross, r.totals.paidBack, r.totals.netSpent, r.totals.held], [120000, 80000, 40000, 560000], method);
   }
 });
+
+test('money back on a one-time purchase offsets it: your own account, months later, another one-time account, Reimbursements, or a card refund', () => {
+  const g = c => ({ onetime_annual: 'onetime', sub_furn: 'onetime', sub_work: 'other', income_other: 'income', other_interest: 'other' })[c] ?? 'free';
+  const roles = { chk: 'asset', card: 'liability' };
+  const run = (spend, back, date, account = 'chk') => repayments([t('older', 'card', '2026-02-20', -90000, spend), t('newer', 'card', '2026-03-01', -40000, spend),
+    t('r', account, date, 90000, back, { description: 'EMPLOYER REIMB' })], { roles, categoryGroup: g }).get('r')?.map(x => [x.spend.id, x.cents]);
+  const whole = [['older', 90000]];                                              // the one of exactly that amount, not the latest
+  assert.deepEqual(run('sub_work', 'sub_work', '2026-03-20'), whole);
+  assert.deepEqual(run('onetime_annual', 'onetime_annual', '2026-08-01'), whole);
+  assert.deepEqual(run('sub_furn', 'onetime_annual', '2026-03-20'), whole);
+  assert.deepEqual(run('onetime_annual', 'income_other', '2026-03-20'), whole);
+  assert.deepEqual(run('onetime_annual', 'onetime_annual', '2026-03-20', 'card'), whole);
+  assert.equal(run('other_interest', 'other_interest', '2026-03-20'), undefined);  // interest is not money back
+});
+
+test('a refund onto the card takes the purchase off what the deposit spent', () => {
+  const roles = { chk: 'asset', card: 'liability' }, g = c => (c === 'income_bonus' ? 'income' : c === 'transfer' ? 'system' : 'onetime');
+  const lines = [t('pay', 'chk', '2026-05-15', 300000, 'income_bonus'), t('sofa', 'card', '2026-05-17', -90000, 'onetime_annual'),
+    t('bill', 'chk', '2026-06-01', -90000, 'transfer', { transfer: 'matched', pairId: 'paid' }), t('paid', 'card', '2026-06-01', 90000, 'transfer', { transfer: 'matched', pairId: 'bill' }),
+    t('refund', 'card', '2026-06-10', 90000, 'onetime_annual'), t('lamp', 'card', '2026-06-12', -5000, 'onetime_annual')];
+  const r = traceCash(lines, { roles, sources: ['pay'], repaid: repayments(lines, { roles, categoryGroup: g }) });
+  assert.equal(r.totals.netSpent, 0); assert.equal(r.totals.held, 210000); assert.equal(r.totals.cardCredit, 90000);   // a credit sits on the card
+  assert.equal(adds(r), 300000);
+});

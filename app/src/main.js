@@ -1659,7 +1659,7 @@ function renderFollow() {
       h('div', { class: 'follow-list' }, xs.sort((a, b) => b.gross - a.gross).flatMap(x => line(`${fmtFull(x.tx.date)} · ${x.tx.description.slice(0, 50)} · ${name(x.tx.account)}${x.back ? ` · ${money(x.gross)} less ${money(x.back)} paid back` : ''}`, x.cents)))));
   };
   // every repayment since the deposit, matched or not, with what it was matched to; changing one is remembered
-  const people = state.txs.filter(t => t.date >= src.date && t.id !== f.id && (repaid.has(t.id) || state.repayLinks[t.id] || fromPerson(t))).sort((a, b) => a.date.localeCompare(b.date));
+  const people = state.txs.filter(t => t.date >= src.date && t.id !== f.id && (repaid.has(t.id) || state.repayLinks[t.id] || fromPerson(t) || (t.cents > 0 && t.category === 'income_other'))).sort((a, b) => a.date.localeCompare(b.date));
   const loose = people.filter(t => !repaid.has(t.id) && state.repayLinks[t.id] !== 'none');
   const fix = t => {
     const now = repaid.get(t.id)?.[0]?.spend.id ?? '', days = s2 => Math.abs(Date.parse(s2.date) - Date.parse(t.date)) / 86400000;
@@ -1686,7 +1686,7 @@ function renderFollow() {
     r.transit.length ? [h('h3', { class: 'set-h', text: 'In transit' }), h('div', { class: 'follow-list' }, r.transit.flatMap(x => line(`${fmtFull(x.tx.date)} · ${x.tx.description.slice(0, 50)}`, x.cents)))] : [],
     people.length ? h('details', { class: 'follow-group', id: 'follow-people', open: !!f.people, ontoggle: e => { f.people = e.target.open; } },
       h('summary', {}, h('span', { text: `Repayments: ${people.filter(t => repaid.has(t.id)).length} matched${loose.length ? `, ${loose.length} not matched` : ''}` })),
-      h('p', { class: 'note', text: 'What people sent you since this deposit and what each one was taken off. If one is wrong, change it here.' }),
+      h('p', { class: 'note', text: 'Money that came back to you since this deposit and what each one was taken off. If one is wrong, change it here.' }),
       h('div', { class: 'follow-list' }, [...loose, ...people.filter(t => !loose.includes(t))].flatMap(t => [h('span', {}, `${fmtFull(t.date)} · ${t.description.slice(0, 50)}`, fix(t)), h('span', { class: 'num', text: money(t.cents) })]))) : null,
     r.moves.length ? h('p', { class: 'note', text: 'Moved between your accounts along the way: ' + r.moves.map(m => `${money(m.cents)} ${name(m.from)} → ${name(m.to)} (${fmtFull(m.date)})`).join('; ') + '.' }) : null,
     h('p', { class: 'note', text: f.method === 'fifo'
